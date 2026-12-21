@@ -31,3 +31,15 @@ spec:
           port: 8080
         initialDelaySeconds: 5
         periodSeconds: 10
+    # Static UI (client/Dockerfile), as deployed with the client-app chart.
+    - name: speaking-character-client
+      image: localhost/speaking-character-client:test
+      ports:
+        - containerPort: 8000
+          hostPort: 8000
+      readinessProbe:
+        httpGet:
+          path: /
+          port: 8000
+        initialDelaySeconds: 1
+        periodSeconds: 3

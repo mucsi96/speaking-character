@@ -1,3 +1,6 @@
+# API server image (mucsi96/node-app chart). The UI is a separate static image,
+# see client/Dockerfile.
+
 # ---- Build stage ----
 FROM node:22-slim AS build
 WORKDIR /app
@@ -8,9 +11,9 @@ COPY client/package.json ./client/
 COPY server/package.json ./server/
 RUN npm install
 
-# Build client and server.
+# Build the server.
 COPY . .
-RUN npm run build
+RUN npm run build -w server
 
 # Prune to production dependencies for the runtime image.
 RUN npm prune --omit=dev
@@ -23,12 +26,11 @@ ENV PORT=8080
 ENV CACHE_DIR=/app/cache
 ENV STATE_FILE=/app/data/state.json
 
-# Server runtime + built artifacts.
+# Server runtime + build output.
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/server/package.json ./server/package.json
 COPY --from=build /app/server/dist ./server/dist
-COPY --from=build /app/client/dist ./client/dist
 # Markdown show content: the server builds the default script from it at boot.
 COPY --from=build /app/client/src/script/content ./client/src/script/content
 

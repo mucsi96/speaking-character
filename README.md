@@ -86,11 +86,20 @@ its bundle and parchment styles never reach the TV display or `/admin`.
 
 ```
 client/   React + react-three-fiber app (Vite); /script renders the parent guide from client/src/script/content/
-server/   Express server: /api/tts proxy + serves the built client
+          client/Dockerfile + client/nginx/ build the static UI image (nginx)
+server/   API-only Express server: everything public is under /api
 scripts/  Deployment & local smoke-test helpers (deploy.sh, pod_up.sh, …)
 test/     Local container smoke-test pod manifest
-Dockerfile
+Dockerfile  API server image
 ```
+
+The server serves **only `/api`** (`/api/state`, `/api/state/script`,
+`/api/state/show`, `/api/events`, `/api/tts`, `/api/script`) plus `/health`,
+`/healthz` and `/metrics` for in-cluster probes. It does not serve the UI. The
+UI (`/`, `/admin`, `/script`, `/models/…` and the Vite assets) is a separate
+static image. In dev and preview, Vite proxies `/api` to the server; in
+Kubernetes the Gateway routes `/api` to the server and everything else to the
+UI on the same host.
 
 ## Local development
 
@@ -147,49 +156,78 @@ ElevenLabs isn't configured it's skipped with a log line.
 
 ## Production build & Docker
 
+Run the production build locally (the server on :3000, the built client on
+:4173 with `/api` proxied to the server):
+
 ```bash
 npm run build
-docker build -t speaking-character .
-docker run -p 8080:8080 --env-file .env speaking-character
-# → http://localhost:8080
+npm start                      # API server on :3000
+npm run preview -w client      # → http://localhost:4173 (and /admin, /script)
 ```
 
-The container listens on `8080` and exposes `/health` (probe) and `/metrics`.
+There are two images:
+
+```bash
+# API server: listens on 8080, exposes /api, /health (probe) and /metrics.
+docker build -t speaking-character .
+docker run -p 8080:8080 --env-file .env speaking-character
+
+# Static UI: nginx (unprivileged) on 8000, serves the built client.
+docker build -f client/Dockerfile -t speaking-character-client .
+docker run -p 8000:8000 speaking-character-client
+```
+
+The UI image serves real files only: `/` returns `index.html` and missing
+paths return 404. In the cluster, the client-app chart's route rewrites page
+loads such as `/admin` and `/script` to `/index.html`, and the node-app route
+sends `/api` to the server. A direct request to `http://localhost:8000/admin`
+returns 404, because there is no Gateway in front of the container.
 
 ### Local container smoke test
 
-Builds the image and runs it as a pod with Podman, then waits for `/health`:
+Builds both images and runs them as one pod with Podman. It waits until the
+server's `/health` and the client's `/` answer, then checks that the server
+no longer serves `/` but still serves `/api/state`, and that the client serves
+`index.html` and the parrot model:
 
 ```bash
-scripts/pod_up.sh     # build + run, polls http://localhost:8080/health
+scripts/pod_up.sh     # build + run: server on :8080, client on :8000
 scripts/pod_down.sh   # tear down
 ```
 
 ## Kubernetes
 
-The app is deployed with the reusable
-[`node-app`](https://github.com/mucsi96/k8s-helm-charts#node_app) Helm chart,
-following the same pattern as
-[skeleton-app](https://github.com/mucsi96/skeleton-app): images are published to
-Docker Hub by the CI pipeline and rolled out by [`scripts/deploy.sh`](scripts/deploy.sh).
+The app is deployed as two releases of the reusable
+[k8s-helm-charts](https://github.com/mucsi96/k8s-helm-charts) on the same host:
+
+| Release        | Chart                        | Image                                   | Routed paths                     |
+| -------------- | ---------------------------- | --------------------------------------- | -------------------------------- |
+| `party`        | `mucsi96/node-app` 28.0.0    | `<DOCKERHUB_USERNAME>/speaking-character`        | `PathPrefix /api` (no rewrite)   |
+| `party-client` | `mucsi96/client-app` 30.0.0  | `<DOCKERHUB_USERNAME>/speaking-character-client` | everything else; page loads → `/index.html` |
+
+The CI pipeline publishes both images to Docker Hub with the same version tag,
+and [`scripts/deploy.sh`](scripts/deploy.sh) rolls them out:
 
 ```bash
 scripts/deploy.sh
 ```
 
-`deploy.sh` pulls the kubeconfig and runtime secrets from Azure Key Vault, then
-runs `helm upgrade --install speaking-character mucsi96/node-app` with the latest
-published image. It expects these environment variables (provided by the
-pipeline) and Key Vault secrets:
+`deploy.sh` pulls the kubeconfig and runtime secrets from Azure Key Vault and
+takes the latest published version tag. It runs `helm upgrade --install` for
+the client (`party-client`) first, then for the server (`party`). The chart
+versions are pinned in the script, so a new chart release cannot change a
+deploy. Bump them on purpose. `/health`, `/healthz` and `/metrics` are not
+under `/api`, so they are reachable only from inside the cluster. It expects
+these environment variables (provided by the pipeline) and Key Vault secrets:
 
 | Source        | Name                                         | Purpose                                  |
 | ------------- | -------------------------------------------- | ---------------------------------------- |
 | Env           | `AZURE_KEYVAULT_NAME`                         | Key Vault holding deploy config          |
-| Env           | `DOCKERHUB_USERNAME`                          | Docker Hub namespace for the image       |
+| Env           | `DOCKERHUB_USERNAME`                          | Docker Hub namespace for both images     |
 | Key Vault     | `k8s-config`                                  | Cluster kubeconfig                       |
-| Key Vault     | `hostname`                                    | Public host for the HTTPRoute            |
+| Key Vault     | `hostname`                                    | Public host for both HTTPRoutes          |
 | Key Vault     | `api-client-id`                               | Azure workload-identity client id        |
-| Key Vault     | `elevenlabs-api-key` / `elevenlabs-voice-id`  | ElevenLabs credentials                   |
+| Key Vault     | `eleven-labs-api-key`                         | ElevenLabs API key (the voice id is set in `deploy.sh`) |
 
 ### Persistent audio cache
 
@@ -211,7 +249,7 @@ against ElevenLabs on the next warm-up. `deploy.sh` provisions one claim via the
 The empty `storageClassName` plus `volumeName` statically bind the claim to the
 pre-provisioned `party-app` PersistentVolume (no dynamic provisioning).
 
-The whole flow (smoke test → publish image → deploy) runs automatically on push
+The whole flow (smoke test → publish both images → deploy) runs automatically on push
 to `main` via [`.github/workflows/pipeline.yml`](.github/workflows/pipeline.yml).
 
 Open the deployed host in the LG TV browser; press OK to start and use the
