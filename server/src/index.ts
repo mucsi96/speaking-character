@@ -2,8 +2,7 @@ import express, { type Request, type Response } from 'express';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile, access } from 'node:fs/promises';
 import { constants as fsConstants } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join, resolve } from 'node:path';
 import {
   allSpeechFor,
   getState,
@@ -16,20 +15,17 @@ import {
   type AppState,
 } from './state.js';
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
-
 const PORT = Number(process.env.PORT ?? 3000);
 const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY ?? '';
 const ELEVENLABS_VOICE_ID = process.env.ELEVENLABS_VOICE_ID ?? '';
 const ELEVENLABS_MODEL_ID = process.env.ELEVENLABS_MODEL_ID ?? 'eleven_multilingual_v2';
 const CACHE_DIR = resolve(process.env.CACHE_DIR ?? join(process.cwd(), 'cache'));
 
-// Static client build. In the Docker image the client lives next to the server
-// dist; in local dev it is built into ../../client/dist relative to this file.
-const CLIENT_DIST = resolve(
-  process.env.CLIENT_DIST ?? join(__dirname, '../../client/dist')
-);
-
+// The server is API-only: every public endpoint lives under `/api`, which is
+// the only path the node-app chart routes through the Gateway. The UI is a
+// separate static image (client/Dockerfile) deployed with the client-app chart.
+// `/health`, `/healthz` and `/metrics` stay outside `/api` and are reachable only
+// from inside the cluster (probes, scraping).
 const app = express();
 app.use(express.json({ limit: '256kb' }));
 
@@ -269,25 +265,11 @@ app.post('/api/tts', async (req: Request, res: Response) => {
   }
 });
 
-// Serve the built client and fall back to index.html for SPA routing.
-app.use(express.static(CLIENT_DIST));
-app.get('*', async (_req: Request, res: Response) => {
-  const indexHtml = join(CLIENT_DIST, 'index.html');
-  if (await fileExists(indexHtml)) {
-    res.sendFile(indexHtml);
-  } else {
-    res
-      .status(404)
-      .send('Client build not found. Run "npm run build" before starting the server.');
-  }
-});
-
 // Load the persisted state (script + show progress) before serving, then start.
 await loadState();
 
 app.listen(PORT, () => {
   console.log(`speaking-character server listening on :${PORT}`);
-  console.log(`  client dist: ${CLIENT_DIST}`);
   console.log(`  cache dir:   ${CACHE_DIR}`);
   console.log(`  voice:       ${ELEVENLABS_VOICE_ID || '(not set)'}`);
   console.log(`  model:       ${ELEVENLABS_MODEL_ID}`);
